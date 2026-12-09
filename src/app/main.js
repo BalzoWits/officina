@@ -332,7 +332,17 @@ function render3D() {
   const cmd = app.mode === 'command' ? app.cmd : null;
   let display = app.model;
   if (cmd) display = app.preview && !app.preview.errors[cmd.draft.id] && !Object.keys(app.preview.errors).some((k) => !app.base.errors[k]) ? app.preview : app.base;
-  vp.setBodies(bodyList(display));
+  let shown = bodyList(display);
+  app.hiddenTouched = [];
+  if (cmd && display === app.preview && app.base) {
+    const before = new Map(app.base.bodies.map((b) => [b.id, b.key]));
+    shown = shown.map((b) => {
+      if (b.visible || before.get(b.id) === b.key) return b;
+      app.hiddenTouched.push(b.name);
+      return { ...b, visible: true, ghost: true };
+    });
+  }
+  vp.setBodies(shown);
   vp.setPickBodies(cmd ? bodyList(app.base) : null);
   vp.gc();
 
@@ -676,6 +686,7 @@ function applyPick(fld, h) {
     const ref = { key: r.key, seed: r.sample };
     if (d.sketch && d.sketch !== h.sketch) { d.regions = []; }
     d.sketch = h.sketch;
+    if (app.cmd.opAuto) d.op = autoOp(d.sketch);
     const regs = regionsOf(sk);
     d.regions = toggle(d.regions.slice(), ref, (a, b) => matchRegion(regs, a) === matchRegion(regs, b));
     if (!d.regions.length) d.sketch = null;
@@ -711,6 +722,12 @@ let previewTimer = null;
 function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(refresh, 140); }
 
 // ---------- comandi ----------
+/** Operazione iniziale: Unisci se lo schizzo è su una faccia di un corpo (si unisce a quello), altrimenti Nuovo corpo. */
+function autoOp(sketchId) {
+  const sk = sketchId && app.doc.features.find((f) => f.id === sketchId);
+  return sk && sk.plane && sk.plane.face ? 'join' : 'new';
+}
+
 function commandCtx(index) {
   const before = app.doc.features.slice(0, index).filter((f) => !f.suppressed);
   const toolFeatures = before.filter((f) => ['extrude', 'revolve', 'hole'].includes(f.type)).map((f) => ({ id: f.id, name: f.name }));
@@ -736,6 +753,9 @@ function openCommand(type, existing = null, preset = null) {
   app.msel = emptySel();
   $('#selbar').hidden = true;
   app.cmd = { type, spec, draft, index, editing: !!existing, ctx, active: null };
+  // Estrudi/Rivoluzione: Unisci solo se lo schizzo sta su una faccia di un corpo, altrimenti Nuovo corpo
+  app.cmd.opAuto = !existing && (type === 'extrude' || type === 'revolve') && !(pre && pre.op);
+  if (app.cmd.opAuto) draft.op = autoOp(draft.sketch);
   app.mode = 'command';
   const picks = visibleFields().filter((f) => f.kind === 'pick');
   const empty = picks.find((f) => !((f.get ? f.get(draft) : draft[f.k]) || []).length && !f.optional);
@@ -1169,6 +1189,7 @@ function renderPanel() {
   el.innerHTML = `<header>${icon(TYPE_ICONS[c.type])}<h2>${esc(c.spec.title)}${c.editing ? ' <small>modifica</small>' : ''}</h2></header>
     <div class="fields">${rows}</div>
     ${err ? `<div class="err">${esc(err)}</div>` : ''}
+    ${!err && app.hiddenTouched && app.hiddenTouched.length ? `<div class="warnbox">${icon('eyeoff', 16)} Il risultato va nel corpo nascosto «${esc(app.hiddenTouched.join('», «'))}»: lo vedi in trasparenza finché il comando è aperto. Per tenerlo separato scegli «Nuovo corpo».</div>` : ''}
     <footer><button class="btn" data-act="cancel">Annulla</button><button class="btn primary" data-act="ok" ${readyToCommit(d) && !err ? '' : 'disabled'}>OK</button></footer>`;
   const af = activePickField();
   setHint(af ? (af.hint || 'Tocca nella vista') : '');
@@ -1201,6 +1222,7 @@ panel.addEventListener('click', (e) => {
     const step = f.unit === '°' ? 15 : f.unit === '' ? 1 : Math.abs(v) < 5 ? 0.5 : 1;
     d[k] = fmt(v + step * Number(t.dataset.step));
   } else if (t.dataset.seg) {
+    if (t.dataset.seg === 'op') app.cmd.opAuto = false; // scelta a mano: non si cambia più da sola
     const f = fby(t.dataset.seg);
     if (f.set) f.set(d, t.dataset.v); else d[f.k] = t.dataset.v;
     const nf = visibleFields().find((x) => x.kind === 'pick' && !(x.get ? x.get(d) : d[x.k] || []).length && !x.optional);
