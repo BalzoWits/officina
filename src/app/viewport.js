@@ -702,3 +702,53 @@ function segDist2(p, a, b) {
   const t = segT(p, a, b);
   return Math.hypot(p[0] - a[0] - t * (b[0] - a[0]), p[1] - a[1] - t * (b[1] - a[1]));
 }
+
+/** Piccola anteprima 3D (finestra di semplificazione): gira da sola, si ruota trascinando. */
+export function meshPreview(canvas) {
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setClearColor(0xeef2f6);
+  const scene = new THREE.Scene();
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x8090a0, 1.6));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+  sun.position.set(1, -1.5, 2);
+  scene.add(sun);
+  const cam = new THREE.PerspectiveCamera(35, 1, 0.1, 1e6);
+  cam.up.set(0, 0, 1);
+  const group = new THREE.Group();
+  scene.add(group);
+  let mesh = null, wire = null, spin = 0, drag = null, alive = true;
+  const size = () => { const w = canvas.clientWidth || 360, h = canvas.clientHeight || 240; renderer.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix(); };
+  canvas.addEventListener('pointerdown', (e) => { drag = e.clientX; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointermove', (e) => { if (drag != null) { spin += (e.clientX - drag) * 0.01; drag = e.clientX; } });
+  canvas.addEventListener('pointerup', () => { drag = null; });
+  const loop = () => {
+    if (!alive || !canvas.isConnected) { renderer.dispose(); return; }
+    if (drag == null) spin += 0.006;
+    group.rotation.z = spin;
+    renderer.render(scene, cam);
+    requestAnimationFrame(loop);
+  };
+  size();
+  requestAnimationFrame(loop);
+  return {
+    set(positions, indices) {
+      if (mesh) { group.remove(mesh, wire); mesh.geometry.dispose(); wire.geometry.dispose(); }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      g.setIndex(new THREE.BufferAttribute(indices, 1));
+      g.computeVertexNormals();
+      g.computeBoundingSphere();
+      const c = g.boundingSphere.center, r = g.boundingSphere.radius || 1;
+      mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: 0xb9c3cf, roughness: 0.6, flatShading: true, side: THREE.DoubleSide }));
+      wire = new THREE.LineSegments(new THREE.WireframeGeometry(g), new THREE.LineBasicMaterial({ color: 0x1d2733, transparent: true, opacity: indices.length / 3 > 60000 ? 0.05 : 0.18 }));
+      mesh.position.set(-c.x, -c.y, -c.z);
+      wire.position.copy(mesh.position);
+      group.add(mesh, wire);
+      const d = r / Math.sin((cam.fov * Math.PI) / 360) * 1.1;
+      cam.position.set(d * 0.55, -d * 0.7, d * 0.45);
+      cam.lookAt(0, 0, 0);
+    },
+    dispose() { alive = false; },
+  };
+}

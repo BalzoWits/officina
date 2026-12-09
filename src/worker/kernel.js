@@ -54,9 +54,31 @@ function regionDrawing(rg) {
 }
 
 // ---------- informazioni per la selezione ----------
+/**
+ * Facce o spigoli distinti di una forma in tempo lineare (raggruppati per codice hash, confronto vero solo
+ * sulle collisioni). I getter .faces/.edges di replicad sono quadratici: su un STL da migliaia di triangoli
+ * impiegavano decine di secondi.
+ */
+function topoList(shape, kind) {
+  const oc = R.getOC();
+  const ex = new oc.TopExp_Explorer(shape.wrapped, oc.TopAbs_ShapeEnum[kind], oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
+  const list = [];
+  const buckets = new Map();
+  for (; ex.More(); ex.Next()) {
+    const s = ex.Current();
+    const h = oc.ReplicadShapeHasher.HashCode(s, 2147483647);
+    let b = buckets.get(h);
+    if (!b) { b = []; buckets.set(h, b); }
+    if (b.some((i) => list[i].wrapped.IsSame(s))) continue;
+    b.push(list.length);
+    list.push(R.cast(s));
+  }
+  return list;
+}
+
 function shapeInfo(shape) {
-  const faces = shape.faces;
-  const edges = shape.edges;
+  const faces = topoList(shape, 'TopAbs_FACE');
+  const edges = topoList(shape, 'TopAbs_EDGE');
   const faceInfo = faces.map((f) => {
     const c = tup(f.center);
     let n = null;
@@ -87,7 +109,8 @@ function shapeInfo(shape) {
       t: e.geomType, m, d, circ,
       f: adj[i].map((fi) => {
         let n = faceInfo[fi].n;
-        try { n = tup(faces[fi].normalAt(m)); } catch { /* */ }
+        // su una faccia piana la normale è la stessa ovunque: si evita il calcolo (migliaia di volte su un STL)
+        if (faceInfo[fi].t !== 'PLANE') { try { n = tup(faces[fi].normalAt(m)); } catch { /* */ } }
         return { i: fi, n };
       }),
     };
@@ -457,15 +480,48 @@ const FEATURES = {
     if (!shape) {
       const bin = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
       const blob = new Blob([bin]);
-      shape = f.format === 'step' ? await R.importSTEP(blob) : await R.importSTL(blob);
+      shape = f.format === 'step' ? await R.importSTEP(blob) : stlToSolid(bin);
       ctx.importCache.set(f.id + ':' + f.hash, shape);
-    }
-    if (f.format === 'stl') {
-      try { const s = R.makeSolid([shape]); if (s && !s.isNull) shape = s; } catch { /* resta guscio */ }
     }
     addBody(st, f.id, shape.clone(), f.fname ? f.fname.replace(/\.[^.]+$/, '') : undefined);
   },
 };
+
+/**
+ * STL → solido. Il lettore di OpenCascade restituisce un insieme di triangoli sciolti: si "cuciono" in un guscio,
+ * il guscio chiuso diventa un solido (girato se i triangoli erano orientati verso l'interno) e le facce
+ * complanari si uniscono (un cubo da STL torna ad avere 6 facce, raccordabili).
+ */
+function stlToSolid(bin) {
+  const oc = R.getOC();
+  const name = `/imp-${Date.now()}-${Math.random().toString(36).slice(2)}.stl`;
+  oc.FS.writeFile(name, bin);
+  try {
+    const reader = new oc.StlAPI_Reader();
+    const raw = new oc.TopoDS_Shell();
+    if (!reader.Read(raw, name)) throw new Error('File STL non leggibile');
+    const sew = new oc.BRepBuilderAPI_Sewing(1e-6, true, true, true, false);
+    sew.Add(raw);
+    sew.Perform(new oc.Message_ProgressRange());
+    const sewed = sew.SewedShape();
+    const solids = [];
+    const ex = new oc.TopExp_Explorer(sewed, oc.TopAbs_ShapeEnum.TopAbs_SHELL, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
+    for (; ex.More(); ex.Next()) {
+      try {
+        const ms = new oc.BRepBuilderAPI_MakeSolid();
+        ms.Add(oc.TopoDS.Shell(ex.Current()));
+        let s = R.cast(ms.Solid());
+        if (R.measureVolume(s) < 0) s = R.cast(s.wrapped.Reversed());
+        try { s = s.simplify(); } catch { /* facce lasciate a triangoli */ }
+        solids.push(s);
+      } catch { /* guscio aperto: lo si salta */ }
+    }
+    if (!solids.length) return R.cast(sewed); // superficie aperta: si vede ma non entra nelle booleane
+    return solids.length === 1 ? solids[0] : R.makeCompound(solids);
+  } finally {
+    try { oc.FS.unlink(name); } catch { /* */ }
+  }
+}
 
 function edgeMod(st, f, ctx, kind) {
   if (!f.edges || !f.edges.length) throw new Error('Seleziona almeno uno spigolo');

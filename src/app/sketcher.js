@@ -303,6 +303,8 @@ export class Sketcher {
       this.state.cur = pl();
     } else if (t === 'point') {
       this.state = { kind: 'point', cur: pl() };
+    } else if (t === 'place') {
+      this.state = { kind: 'place', cur: pl() };
     }
     this.render();
   }
@@ -424,6 +426,17 @@ export class Sketcher {
       this.placeExact({ ...this.lockExpr }, (x) => this.evalExpr(x));
       return;
     }
+    if (st.kind === 'place') {
+      this.push();
+      this.insertGeo(cur);
+      this.placeGeo = null;
+      this.tool = 'select';
+      this.state = null;
+      this.resolve();
+      this.changed();
+      this.toast('Forma importata nello schizzo', 'ok');
+      return;
+    }
     if (st.kind === 'point') {
       if (!cur.point) { this.push(); this.materialize(cur); this.resolve(); }
       this.state = null;
@@ -484,6 +497,31 @@ export class Sketcher {
       { id: this.nid('c'), type: 'vertical_l', l_id: l2 }, { id: this.nid('c'), type: 'vertical_l', l_id: l4 },
     );
     return { p1, p2, p3, p4, l1, l2, l3, l4 };
+  }
+
+  // ---------- forma importata (SVG) da posare ----------
+  /** geo: geometria centrata sull'origine; il prossimo tocco ne sceglie il centro. */
+  startPlace(geo) {
+    this.cmd = null;
+    this.clearLocks();
+    this.sel.clear();
+    this.placeGeo = geo;
+    this.tool = 'place';
+    const [x, y] = this.toK(this.W / 2, this.H / 2);
+    this.state = { kind: 'place', cur: { x, y } };
+    this.render();
+    this.emit();
+  }
+  insertGeo(at) {
+    const map = new Map();
+    const pre = { point: 'p', line: 'l', arc: 'a', circle: 'k' };
+    for (const g of this.placeGeo) map.set(g.id, this.nid(pre[g.type] || 'g'));
+    for (const g of this.placeGeo) {
+      const n = { ...g, id: map.get(g.id) };
+      for (const k of ['p1_id', 'p2_id', 'c_id', 'start_id', 'end_id']) if (n[k]) n[k] = map.get(n[k]);
+      if (n.type === 'point') { n.x += at.x; n.y += at.y; }
+      this.sk.geo.push(n);
+    }
   }
 
   // ---------- poligono regolare ----------
@@ -556,6 +594,7 @@ export class Sketcher {
     if (t === 'poly') return st ? `Tocca per grandezza e rotazione (${this.polyMode === 'flats' ? 'il punto è a metà di un lato' : 'il punto è un vertice'}) o scrivi la misura` : `Poligono a ${this.polyN} lati: tocca il centro`;
     if (t === 'arc') return !st ? 'Tocca l\'inizio dell\'arco' : st.pts.length === 1 ? 'Tocca la fine dell\'arco' : 'Tocca un punto per cui passa l\'arco';
     if (t === 'point') return 'Tocca per aggiungere un punto (serve ad esempio come centro dei fori)';
+    if (t === 'place') return 'Tocca dove mettere il centro della forma importata (Esc per annullare)';
     if (t === 'dim') return st && st.items && st.items.length ? 'Tocca un secondo elemento, oppure un punto vuoto per quotare la lunghezza' : 'Tocca una linea, un cerchio o due punti da quotare';
     if (t === 'select') return 'Tocca per selezionare · trascina punti e linee · tocca una quota per cambiarla';
     if (t === 'trim') return 'Taglia: tocca il pezzo di linea o curva da togliere (si taglia tra gli incroci)';
@@ -1468,6 +1507,7 @@ export class Sketcher {
   }
 
   cancel() {
+    if (this.tool === 'place') { this.placeGeo = null; this.state = null; this.tool = 'select'; this.render(); this.emit(); return true; }
     if (this.cmd) { this.cmdCancel(); return true; }
     if (this.hasLocks()) { this.clearLocks(); if (this.lastCursor) this.trackCursor(...this.lastCursor, this.lastPointer || 'mouse'); this.emit(); return true; }
     if (this.state) { this.state = null; this.sel.clear(); this.render(); this.emit(); return true; }
@@ -1769,6 +1809,16 @@ export class Sketcher {
       out.push(`<circle cx="${f1(ax)}" cy="${f1(ay)}" r="${f1(r * this.view.s)}" class="sk-preview"/><circle cx="${f1(ax)}" cy="${f1(ay)}" r="3" class="sk-pt sel"/>`);
       const [bx, by] = S(cur.x, cur.y);
       out.push(`<text x="${f1(bx + 14)}" y="${f1(by - 14)}" class="sk-hint">⌀ ${fmt(r * 2, 2)}</text>`);
+    } else if (st.kind === 'place' && this.placeGeo) {
+      const P = new Map(this.placeGeo.map((g) => [g.id, g]));
+      const d = [];
+      const T = (x, y) => S(x + cur.x, y + cur.y).map(f1).join(' ');
+      for (const g of this.placeGeo) {
+        if (g.type === 'line') { const a = P.get(g.p1_id), b = P.get(g.p2_id); d.push(`M${T(a.x, a.y)}L${T(b.x, b.y)}`); }
+        else if (g.type === 'circle') { const c = P.get(g.c_id); const r = g.radius * this.view.s; const [x, y] = S(c.x + cur.x, c.y + cur.y); d.push(`M${f1(x - r)} ${f1(y)}a${f1(r)} ${f1(r)} 0 1 0 ${f1(2 * r)} 0a${f1(r)} ${f1(r)} 0 1 0 ${f1(-2 * r)} 0`); }
+        else if (g.type === 'arc') { const c = P.get(g.c_id); d.push(this.arcPath(g, { x: c.x + cur.x, y: c.y + cur.y })); }
+      }
+      out.push(`<path d="${d.join('')}" class="sk-preview"/>`);
     } else if (st.kind === 'poly') {
       const g = this.polyGeom(st.start, cur);
       const pts = g.verts.map(([x, y]) => S(x, y).map(f1).join(' '));

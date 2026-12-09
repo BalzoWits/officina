@@ -2,6 +2,8 @@
 import { Viewport, bodyColor } from './viewport.js';
 import { Sketcher, newSketchGeo, SKETCH_CMDS } from './sketcher.js';
 import { readSvg, svgToSketch } from './svgimport.js';
+import { parseSTL, weld, simplifyLevels, toBinarySTL, HEAVY_TRIANGLES } from './stlsimplify.js';
+import { meshPreview } from './viewport.js';
 import { Sync, cloudConfigured } from './cloud.js';
 import { initSolver, solve } from './solver.js';
 import { Cad } from './cad.js';
@@ -136,7 +138,26 @@ async function boot() {
   sync.start();
 }
 
+/** Prima di cambiare progetto: schizzo o comando aperti si chiudono e il progetto che si lascia si salva subito. */
+async function leaveEditing() {
+  if (!app.project || !app.doc) return;
+  if (app.mode === 'sketch') {
+    const empty = app.sketch && app.sketch.isNew && !sketcher.sk.geo.some((g) => !g.ref);
+    finishSketch(!empty);
+  } else if (app.mode === 'command') { app.cmd = null; app.preview = null; app.mode = 'model'; }
+  else if (app.mode === 'pickPlane') app.mode = 'model';
+  hideQuick();
+  setHint('');
+  clearTimeout(saveTimer);
+  if (JSON.stringify(app.doc) !== app.savedJson) {
+    app.savedJson = JSON.stringify(app.doc);
+    await store.saveProject({ id: app.project.id, name: app.doc.name, doc: app.doc, rev: app.project.rev || 0, dirty: true });
+    sync.schedulePush(app.project.id);
+  }
+}
+
 async function openProject(p) {
+  await leaveEditing();
   if (!p.doc) {
     try { p = await sync.ensureLocal(p.id); } catch (e) { toast(e.message, 'warn'); return; }
   }
@@ -864,7 +885,7 @@ const MODEL_TOOLS = [
 const SKETCH_TOOLS = [
   { group: 'Disegna' },
   ['select', 'Seleziona', 'tool'], ['line', 'Linea', 'tool'], ['rect', 'Rettangolo', 'tool'], ['circle', 'Cerchio', 'tool'], ['polygon', 'Poligono', 'tool', 'poly'],
-  ['arc', 'Arco', 'tool'], ['point', 'Punto', 'tool'], ['magnet', 'Magnete', 'toggle'],
+  ['arc', 'Arco', 'tool'], ['point', 'Punto', 'tool'], ['svg', 'Importa SVG', 'act'], ['magnet', 'Magnete', 'toggle'],
   { group: 'Misura' },
   ['dim', 'Quota', 'tool'],
   { group: 'Modifica' },
@@ -909,6 +930,7 @@ $('#toolbar').addEventListener('click', (e) => {
     else if (kind === 'cons') { if (sketcher.sel.size && sketcher.consReady(name)) sketcher.applyConstraint(name); else sketcher.setTool('c:' + name); }
     else if (name === 'construction') sketcher.toggleConstruction();
     else if (name === 'trash') sketcher.deleteSelection();
+    else if (name === 'svg') importSvgToSketch();
     renderTopbar();
     return;
   }
@@ -1390,13 +1412,113 @@ function importModel() {
     const file = inp.files[0];
     if (!file) return;
     if (/\.svg$/i.test(file.name)) { importSvg(file); return; }
-    if (file.size > 25e6) { toast('File troppo grande (max 25 MB)', 'warn'); return; }
-    const buf = new Uint8Array(await file.arrayBuffer());
+    const isStl = /\.stl$/i.test(file.name);
+    // un STL pesante si può alleggerire, quindi il limite vale per il risultato; uno STEP entra così com'è
+    if (file.size > (isStl ? 300e6 : 25e6)) { toast(`File troppo grande (max ${isStl ? 300 : 25} MB)`, 'warn'); return; }
+    let bytes = new Uint8Array(await file.arrayBuffer());
+    let note = '';
+    if (isStl) {
+      let tri;
+      try { tri = parseSTL(bytes.buffer); } catch (e) { toast(e.message, 'warn'); return; }
+      const count = tri.length / 9;
+      if (count > HEAVY_TRIANGLES) {
+        const choice = await chooseSimplification(file.name, tri);
+        if (!choice) return;
+        bytes = choice.bytes;
+        note = choice.note;
+      } else if (!(bytes.length === 84 + count * 50)) bytes = toBinarySTL(...Object.values(weld(tri)));
+    }
+    if (bytes.length > 25e6) { toast('Ancora troppo pesante (oltre 25 MB): scegli un livello più leggero', 'warn'); return; }
     let bin = '';
-    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-    const format = /\.stl$/i.test(file.name) ? 'stl' : 'step';
-    const f = { id: fid(), type: 'import', name: file.name, format, fname: file.name, data: btoa(bin), hash: `${file.size}-${file.lastModified}` };
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    const f = { id: fid(), type: 'import', name: file.name, format: isStl ? 'stl' : 'step', fname: file.name, data: btoa(bin), hash: `${bytes.length}-${file.lastModified}` };
     commit((d) => { d.features.splice(insertIndex(), 0, f); if (d.rollback != null) d.rollback += 1; });
+    if (note) toast(note, 'ok');
+  };
+  inp.click();
+}
+
+/** STL con molti triangoli: finestra con i livelli di alleggerimento e l'anteprima. Ritorna { bytes, note } o null. */
+function chooseSimplification(name, tri) {
+  return new Promise((resolve) => {
+    let done = false;
+    const total = tri.length / 9;
+    const nf = (n) => Math.round(n).toLocaleString('it-IT');
+    modal(`<h2>Modello pesante</h2>
+      <p class="note"><b>${esc(name)}</b> ha <b>${nf(total)} triangoli</b>. Così può rendere lenta l'app, soprattutto su iPad: conviene alleggerirlo. La forma resta la stessa entro lo scarto indicato.</p>
+      <canvas class="mprev"></canvas>
+      <div class="levels"><p class="note">Calcolo le versioni alleggerite…</p></div>
+      <footer><button class="btn" data-close>Annulla</button><button class="btn primary" data-go disabled>Importa</button></footer>`, (el, close) => {
+      const prev = meshPreview(el.querySelector('.mprev'));
+      const box = el.querySelector('.levels');
+      let levels = [], sel = null, mesh = null;
+      const show = () => {
+        box.innerHTML = levels.map((l) => `<button class="lvl ${l === sel ? 'on' : ''}" data-l="${l.key}"><b>${esc(l.label)}</b><span>${nf(l.triangles)} triangoli</span><small>${l.key === 'original' ? 'nessuna modifica' : `scarto ≈ ${fmt(l.errorMm, l.errorMm < 0.1 ? 3 : 2)} mm`}</small></button>`).join('');
+        prev.set(mesh.positions, sel.indices);
+      };
+      // il calcolo parte dopo che la finestra è apparsa
+      setTimeout(async () => {
+        try {
+          mesh = weld(tri);
+          levels = await simplifyLevels(mesh);
+          sel = levels.find((l) => l.key === 'medium') || levels[0];
+          show();
+          el.querySelector('[data-go]').disabled = false;
+        } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+      }, 30);
+      el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-l]');
+        if (b) { sel = levels.find((l) => l.key === b.dataset.l); show(); return; }
+        if (e.target.closest('[data-go]') && sel) {
+          done = true;
+          const bytes = toBinarySTL(mesh.positions, sel.indices);
+          const note = sel.key === 'original' ? '' : `Importato alleggerito: ${nf(sel.triangles)} triangoli invece di ${nf(total)}`;
+          prev.dispose();
+          close();
+          resolve({ bytes, note });
+        }
+      });
+    });
+    const host = $('#modal');
+    const obs = new MutationObserver(() => { if (host.hidden) { obs.disconnect(); if (!done) resolve(null); } });
+    obs.observe(host, { attributes: true });
+  });
+}
+
+/** SVG dentro lo schizzo aperto: si sceglie la larghezza, poi si tocca dove metterlo. */
+function importSvgToSketch() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.svg,image/svg+xml';
+  inp.onchange = async () => {
+    const file = inp.files[0];
+    if (!file) return;
+    let data;
+    try { data = readSvg(await file.text()); } catch (e) { toast(e.message, 'warn'); return; }
+    const { box } = data;
+    modal(`<h2>Importa SVG nello schizzo</h2>
+      <p class="note"><b>${esc(file.name)}</b> · misure nel file: ${fmt(box.w, 2)} × ${fmt(box.h, 2)} mm. Dopo «Continua» tocca nello schizzo dove mettere il centro.</p>
+      <div class="field"><label>Larghezza (le proporzioni restano)</label><div class="num"><input data-w value="${fmt(box.w, 2)}" inputmode="decimal" autocomplete="off"><span class="unit">mm</span></div><div class="val" data-h></div></div>
+      <div class="field row"><label>Blocca la forma importata <small class="note">(consigliato: lo schizzo resta veloce)</small></label><button class="switch on" data-fix role="switch"><span></span></button></div>
+      <footer><button class="btn" data-close>Annulla</button><button class="btn primary" data-go>Continua</button></footer>`, (el, close) => {
+      const w = el.querySelector('[data-w]'), hEl = el.querySelector('[data-h]');
+      const upd = () => { const v = parseFloat(w.value.replace(',', '.')); hEl.textContent = v > 0 ? `altezza ${fmt((box.h * v) / box.w, 2)} mm` : 'valore non valido'; };
+      upd();
+      w.oninput = upd;
+      el.addEventListener('click', (e) => {
+        const t = e.target.closest('button');
+        if (!t) return;
+        if (t.dataset.fix !== undefined) t.classList.toggle('on');
+        else if (t.dataset.go !== undefined) {
+          const v = parseFloat(w.value.replace(',', '.'));
+          if (!(v > 0)) return;
+          const { geo } = svgToSketch(data, { scale: box.w > 0 ? v / box.w : 1, anchor: 'center', fixed: el.querySelector('[data-fix]').classList.contains('on') });
+          close();
+          sketcher.startPlace(geo);
+          renderTopbar();
+        }
+      });
+    });
   };
   inp.click();
 }
@@ -1726,6 +1848,7 @@ const HELP = {
       ['rect', 'Rettangolo: due angoli opposti. Cerchio: centro e raggio. Arco: inizio, fine e un punto di passaggio.'],
       ['polygon', 'Poligono: esagono, ottagono… (da 3 a 12 lati). Tocca il centro, poi grandezza e rotazione. Nella barra scegli se la misura è tra i lati piatti (la chiave, es. dado M5 = 8 mm) o tra gli angoli. Resta regolare anche cambiando la quota.'],
       ['point', 'Punto: punti liberi, ad esempio i centri dei fori.'],
+      ['svg', 'Importa SVG: aggiunge un disegno SVG allo schizzo aperto; scegli la larghezza e poi tocca dove metterlo.'],
       ['dim', 'Misure esatte. Col dito: mentre disegni compare in basso la barra per lunghezza e angolo, larghezza e altezza, diametro. Col mouse: scrivi subito il numero, Tab passa all\'angolo, Invio conferma; il valore scritto si blocca e il punto segue il mouse solo sull\'altra misura.'],
     ]],
     ['Quote', [
