@@ -121,7 +121,7 @@ function openAccount() {
 }
 
 async function boot() {
-  setLoading('Carico il motore CAD (circa 20 MB la prima volta)…');
+  setLoading('Carico il motore CAD (circa 8 MB la prima volta)…');
   try {
     await Promise.all([initSolver(new URL('./planegcs.wasm', import.meta.url).href), cad.call('init')]);
   } catch (e) {
@@ -130,7 +130,9 @@ async function boot() {
   }
   let p = null;
   const last = store.lastProjectId();
-  if (last) { try { p = await store.loadProject(last); } catch { /* */ } }
+  const safe = new URLSearchParams(location.search).has('vuoto');
+  if (safe) toast('Avvio senza riaprire l\'ultimo progetto: i tuoi progetti sono nel menu ☰', 'ok');
+  else if (last) { try { p = await store.loadProject(last); } catch { /* */ } }
   if (p && !p.doc) p = (await store.listFull()).find((x) => x.doc) || null;
   if (!p) p = { id: store.newId(), name: 'Primo progetto', doc: store.newDoc('Primo progetto'), dirty: true };
   await openProject(p);
@@ -174,6 +176,7 @@ async function openProject(p) {
   sync.watch(p.id);
   vp.setGrid(app.doc.ui.grid !== false);
   renderAll();
+  setLoading(null);
   await refresh();
   vp.fit(false);
 }
@@ -223,7 +226,7 @@ let busy = false, queued = false;
 async function refresh() {
   if (busy) { queued = true; return; }
   busy = true;
-  try { await doRefresh(); } catch (e) { toast(e.message, 'warn'); } finally {
+  try { await doRefresh(); } catch (e) { if (e.message !== 'Ricostruzione interrotta') toast(e.message, 'warn'); } finally {
     busy = false;
     if (queued) { queued = false; refresh(); }
   }
@@ -236,8 +239,11 @@ async function rebuild(features, upto = null) {
 }
 const insertIndex = () => (app.doc.rollback == null ? app.doc.features.length : app.doc.rollback);
 
+let slowTimer = null;
 async function doRefresh() {
   setBusy(true);
+  clearTimeout(slowTimer);
+  slowTimer = setTimeout(() => { $('#slow').hidden = false; }, 4000);
   try {
     if (app.mode === 'command' && app.cmd) {
       const c = app.cmd;
@@ -257,7 +263,24 @@ async function doRefresh() {
       const nErr = Object.keys(app.model.errors).length;
       setStatus(nErr ? `${nErr} feature con errori` : `Ricostruito in ${app.model.ms} ms`, nErr ? 'warn' : '');
     }
-  } finally { setBusy(false); }
+  } finally { setBusy(false); clearTimeout(slowTimer); $('#slow').hidden = true; }
+}
+
+/** Interrompe una ricostruzione troppo lunga: motore riavviato, modello vuoto finché non si cambia qualcosa. */
+async function stopRebuild() {
+  $('#slow').hidden = true;
+  setLoading('Riavvio il motore CAD…');
+  queued = false;
+  try { await cad.restart(); } catch (e) { setLoading('Il motore CAD non si è riavviato: ricarica la pagina.', true); return; }
+  // le mesh in memoria appartenevano al motore precedente
+  vp.setBodies([]); vp.setPickBodies(null); vp.gc();
+  if (app.mode === 'command') { app.cmd = null; app.mode = 'model'; }
+  app.model = { bodies: [], frames: {}, errors: {}, ms: 0 };
+  app.stopped = true;
+  setLoading(null);
+  renderAll();
+  render3D();
+  toast('Ricostruzione interrotta. Puoi aprire un altro progetto dal menu ☰, oppure sopprimere dalla cronologia la feature pesante (es. un\'importazione).', 'warn');
 }
 
 /** Feature provvisorie del comando aperto (il foro su faccia crea anche il suo schizzo). */
@@ -1899,6 +1922,7 @@ function openHelp(first = app.mode === 'sketch' ? 'sketch' : 'model') {
 // ---------- pulsanti fissi ----------
 $('#btnHelp').onclick = () => openHelp();
 $('#btnProjects').onclick = openProjects;
+$('#slow').querySelector('[data-stop]').onclick = stopRebuild;
 $('#btnCloud').onclick = openAccount;
 $('#btnTree').onclick = () => $('#browser').classList.toggle('open');
 $('#btnUndo').onclick = undo;
