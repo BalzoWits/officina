@@ -1518,6 +1518,38 @@ export class Sketcher {
   // ---------- eventi ----------
   bind() {
     const el = this.svg;
+    // rotella premuta (tasto centrale): sposta la vista con qualunque strumento, come nella vista 3D
+    el.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
+    el.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
+    el.addEventListener('pointerdown', (e) => {
+      if (!this.active || e.pointerType !== 'mouse' || e.button !== 1) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      el.setPointerCapture(e.pointerId);
+      this.midPan = { id: e.pointerId, sx: e.clientX, sy: e.clientY, cx: this.view.cx, cy: this.view.cy };
+      el.style.cursor = 'grabbing';
+    });
+    el.addEventListener('pointermove', (e) => {
+      const m = this.midPan;
+      if (!m || e.pointerId !== m.id) return;
+      e.stopImmediatePropagation();
+      this.view.cx = m.cx - (e.clientX - m.sx) / this.view.s;
+      this.view.cy = m.cy + (e.clientY - m.sy) / this.view.s;
+      this.vp.setSketchView(this.view);
+      this.render();
+    });
+    const midEnd = (e) => {
+      const m = this.midPan;
+      if (!m || e.pointerId !== m.id || (e.type === 'pointerup' && e.button !== 1)) return;
+      e.stopImmediatePropagation();
+      this.midPan = null;
+      el.style.cursor = '';
+      // l'anteprima dello strumento torna sotto il cursore
+      const r = el.getBoundingClientRect();
+      this.trackCursor(e.clientX - r.left, e.clientY - r.top, 'mouse');
+    };
+    el.addEventListener('pointerup', midEnd);
+    el.addEventListener('pointercancel', midEnd);
     el.addEventListener('pointerdown', (e) => {
       if (!this.active) return;
       el.setPointerCapture(e.pointerId);
