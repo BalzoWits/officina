@@ -17,4 +17,5 @@ await build({
 });
 copyFileSync('node_modules/replicad-opencascadejs/dist/replicad_single.wasm', 'dist/replicad_single.wasm');
 copyFileSync('node_modules/@salusoft89/planegcs/dist/planegcs_dist/planegcs.wasm', 'dist/planegcs.wasm');
+copyFileSync('node_modules/manifold-3d/manifold.wasm', 'dist/manifold.wasm');
 console.log('wasm copiati in dist/');

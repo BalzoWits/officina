@@ -1,13 +1,19 @@
 // Worker CAD: OpenCascade fuori dal thread della pagina.
 import opencascade from 'replicad-opencascadejs';
 import * as R from 'replicad';
-import { Kernel, infoOf, errMessage, displayMeshes } from './kernel.js';
+import Manifold from 'manifold-3d';
+import { Kernel, infoOf, errMessage, displayMeshes, setManifoldWasm, isMesh } from './kernel.js';
 import { zipStore } from './zip.js';
 
 let kernel = null;
 const ready = (async () => {
-  const oc = await opencascade({ locateFile: () => new URL('./replicad_single.wasm', self.location.href).href });
+  const [oc, mf] = await Promise.all([
+    opencascade({ locateFile: () => new URL('./replicad_single.wasm', self.location.href).href }),
+    // Manifold: booleane veloci per i corpi a mesh (STL). Se non si carica, resta tutto su OpenCascade.
+    Manifold({ locateFile: () => new URL('./manifold.wasm', self.location.href).href }).catch(() => null),
+  ]);
   R.setOC(oc);
+  if (mf) { mf.setup(); setManifoldWasm(mf); }
   kernel = new Kernel();
 })();
 
@@ -23,7 +29,7 @@ function meshBody(shape) {
   const tol = Math.min(0.2, Math.max(0.005, diag * 0.0008));
   const inf = infoOf(shape);
   const dm = inf.light ? displayMeshes.get(shape) : null;
-  const m = dm ? { vertices: dm.vertices, normals: dm.normals, triangles: dm.triangles } : shape.mesh({ tolerance: tol, angularTolerance: 0.25 });
+  const m = isMesh(shape) ? shape.mesh() : dm ? { vertices: dm.vertices, normals: dm.normals, triangles: dm.triangles } : shape.mesh({ tolerance: tol, angularTolerance: 0.25 });
   if (inf.light) {
     // corpo "intero" (STL): solo i triangoli da disegnare, niente spigoli né facce selezionabili
     return { light: true, vertices: new Float32Array(m.vertices), normals: new Float32Array(m.normals), triangles: new Uint32Array(m.triangles), faceGroups: [], lines: new Float32Array(0), edgeGroups: [], faceInfo: [], edgeInfo: [] };
@@ -87,6 +93,7 @@ function shapesFor(ids) {
 }
 
 function fineMesh(shape) {
+  if (isMesh(shape)) return shape.mesh();
   const dm = displayMeshes.get(shape);
   if (dm) return { vertices: dm.vertices, triangles: dm.triangles };
   return shape.mesh({ tolerance: 0.01, angularTolerance: 0.1 });
@@ -152,6 +159,8 @@ async function exportFile({ format, ids, name }) {
   if (format === 'stl') return stlBinary(list);
   if (format === '3mf') return threeMF(list, name);
   if (format === 'step') {
+    const mesh = list.find(({ b }) => isMesh(b.shape));
+    if (mesh) throw new Error(`«${mesh.b.name}» è fatto di triangoli (viene da un STL): si esporta in 3MF o STL, non in STEP`);
     const blob = R.exportSTEP(list.map(({ b }) => ({ shape: b.shape, name: b.name })));
     return new Uint8Array(await blob.arrayBuffer());
   }
@@ -163,8 +172,8 @@ async function measure({ ids }) {
   const list = shapesFor(ids);
   return list.map(({ id, b }) => {
     let volume = null, area = null, bbox = null;
-    try { volume = R.measureVolume(b.shape); } catch { /* */ }
-    try { area = R.measureArea(b.shape); } catch { /* */ }
+    try { volume = isMesh(b.shape) ? b.shape.volume() : R.measureVolume(b.shape); } catch { /* */ }
+    try { area = isMesh(b.shape) ? b.shape.surfaceArea() : R.measureArea(b.shape); } catch { /* */ }
     try { bbox = b.shape.boundingBox.bounds; } catch { /* */ }
     return { id, name: b.name, volume, area, bbox };
   });

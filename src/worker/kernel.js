@@ -143,7 +143,7 @@ function faceCount(shape) {
 function infoOf(shape) {
   let inf = infoCache.get(shape);
   if (!inf) {
-    inf = faceCount(shape) > LIGHT_FACES ? { light: true, faces: [], edges: [], faceInfo: [], edgeInfo: [] } : shapeInfo(shape);
+    inf = isMesh(shape) || faceCount(shape) > LIGHT_FACES ? { light: true, faces: [], edges: [], faceInfo: [], edgeInfo: [] } : shapeInfo(shape);
     infoCache.set(shape, inf);
   }
   return inf;
@@ -238,7 +238,59 @@ function bodyOf(st, id) {
   if (!b) throw new Error('Corpo non trovato');
   return b;
 }
+// ---------- corpi a mesh (Manifold) ----------
+// Gli STL pesanti restano mesh: le booleane con una mesh le fa Manifold (frazioni di secondo),
+// mentre OpenCascade sui modelli a triangoli può impiegare minuti.
+let MANIFOLD = null;
+export function setManifoldWasm(w) { MANIFOLD = w; R.setManifold(w); }
+export const isMesh = (s) => !!s && !!R.MeshShape && s instanceof R.MeshShape;
+const toMesh = (s) => (isMesh(s) ? s : s.meshShape({ tolerance: 0.01, angularTolerance: 0.1 }));
+function boolOp(a, b, op) {
+  if (isMesh(a) || isMesh(b)) {
+    const A = toMesh(a), B = toMesh(b);
+    return op === 'cut' ? A.cut(B) : op === 'intersect' ? A.intersect(B) : A.fuse(B);
+  }
+  return op === 'cut' ? a.cut(b) : op === 'intersect' ? a.intersect(b) : a.fuse(b);
+}
+
+/** STL binario → mesh Manifold (vertici uniti, triangoli girati se orientati verso l'interno). null se non è un solido chiuso. */
+function stlToMesh(bin) {
+  if (!MANIFOLD) return null;
+  const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  if (bin.byteLength < 84) return null;
+  const n = dv.getUint32(80, true);
+  if (84 + n * 50 !== bin.byteLength) return null;
+  const map = new Map();
+  const pos = [];
+  const tri = new Uint32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < 3; j++) {
+      const o = 84 + i * 50 + 12 + j * 12;
+      const x = dv.getFloat32(o, true), y = dv.getFloat32(o + 4, true), z = dv.getFloat32(o + 8, true);
+      const key = `${Math.round(x * 1e4)},${Math.round(y * 1e4)},${Math.round(z * 1e4)}`;
+      let v = map.get(key);
+      if (v === undefined) { v = pos.length / 3; map.set(key, v); pos.push(x, y, z); }
+      tri[i * 3 + j] = v;
+    }
+  }
+  // volume con segno: negativo = triangoli orientati verso l'interno
+  let vol = 0;
+  for (let i = 0; i < tri.length; i += 3) {
+    const a = tri[i] * 3, b = tri[i + 1] * 3, c = tri[i + 2] * 3;
+    vol += pos[a] * (pos[b + 1] * pos[c + 2] - pos[b + 2] * pos[c + 1]) - pos[a + 1] * (pos[b] * pos[c + 2] - pos[b + 2] * pos[c]) + pos[a + 2] * (pos[b] * pos[c + 1] - pos[b + 1] * pos[c]);
+  }
+  if (vol < 0) for (let i = 0; i < tri.length; i += 3) { const t = tri[i + 1]; tri[i + 1] = tri[i + 2]; tri[i + 2] = t; }
+  try {
+    const mesh = new MANIFOLD.Mesh({ numProp: 3, vertProperties: new Float32Array(pos), triVerts: tri });
+    mesh.merge();
+    const man = new MANIFOLD.Manifold(mesh);
+    if (man.isEmpty()) return null;
+    return new R.MeshShape(man);
+  } catch { return null; }
+}
+
 function isEmpty(shape) {
+  if (isMesh(shape)) return shape.isEmpty;
   try { return !shape || shape.isNull || (shape.solids && shape.solids.length === 0 && shape.faces.length === 0); } catch { return true; }
 }
 function bboxOverlap(a, b) {
@@ -255,7 +307,7 @@ function applyOp(st, f, tool, op, defaultTarget, newId) {
   if (op === 'join') {
     const t = (targets && targets[0]) || defaultTarget || lastBody(st);
     const b = bodyOf(st, t);
-    setBody(st, t, b.shape.fuse(tool));
+    setBody(st, t, boolOp(b.shape, tool, 'join'));
     return { op, targets: [t] };
   }
   if (op === 'cut' || op === 'intersect') {
@@ -266,7 +318,7 @@ function applyOp(st, f, tool, op, defaultTarget, newId) {
       const b = st.bodies.get(id);
       if (op === 'cut' && !bboxOverlap(b.shape, tool)) continue;
       let r;
-      try { r = op === 'cut' ? b.shape.cut(tool) : b.shape.intersect(tool); } catch (e) { throw new Error(`Operazione fallita su ${b.name}`); }
+      try { r = boolOp(b.shape, tool, op); } catch (e) { throw new Error(`Operazione fallita su ${b.name}`); }
       if (isEmpty(r)) removeBody(st, id); else setBody(st, id, r);
       touched.push(id);
     }
@@ -472,7 +524,7 @@ const FEATURES = {
     if (!tools.length) throw new Error('Seleziona i corpi utensile');
     for (const id of tools) {
       const b = bodyOf(st, id);
-      shape = f.op === 'cut' ? shape.cut(b.shape) : f.op === 'intersect' ? shape.intersect(b.shape) : shape.fuse(b.shape);
+      shape = boolOp(shape, b.shape, f.op === 'cut' || f.op === 'intersect' ? f.op : 'join');
     }
     if (isEmpty(shape)) removeBody(st, f.target); else setBody(st, f.target, shape);
     if (!f.keep) for (const id of tools) removeBody(st, id);
@@ -498,8 +550,10 @@ const FEATURES = {
     if (!shape) {
       const bin = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
       const blob = new Blob([bin]);
-      shape = f.format === 'step' ? await R.importSTEP(blob) : stlToSolid(bin);
-      if (f.format === 'stl') { try { stlMeshes.set(shape, stlDisplayMesh(bin, flippedStl.has(shape))); } catch { /* si disegna col motore */ } }
+      const heavy = f.format === 'stl' && bin.byteLength >= 84 && new DataView(bin.buffer, bin.byteOffset).getUint32(80, true) > LIGHT_FACES;
+      shape = heavy ? stlToMesh(bin) : null;
+      if (!shape) shape = f.format === 'step' ? await R.importSTEP(blob) : stlToSolid(bin);
+      if (f.format === 'stl' && !isMesh(shape)) { try { stlMeshes.set(shape, stlDisplayMesh(bin, flippedStl.has(shape))); } catch { /* si disegna col motore */ } }
       ctx.importCache.set(f.id + ':' + f.hash, shape);
     }
     const copy = shape.clone();
@@ -636,7 +690,7 @@ function replicate(st, f, xf) {
     const t = st.tools.get(src.feature);
     if (!t) throw new Error('La feature sorgente non ha una forma ripetibile');
     let all = null;
-    for (const fn of xf) { const c = fn(t.tool); all = all ? all.fuse(c) : c; }
+    for (const fn of xf) { const c = fn(t.tool); all = all ? boolOp(all, c, 'join') : c; }
     if (t.op === 'new') {
       xf.forEach((fn, k) => addBody(st, `${f.id}:${k}`, fn(t.tool)));
     } else {
@@ -650,7 +704,7 @@ function replicate(st, f, xf) {
       xf.forEach((fn, k) => addBody(st, `${f.id}:${k}`, fn(b.shape), `${b.name} (${k + 2})`));
     } else {
       let s = b.shape;
-      for (const fn of xf) s = s.fuse(fn(b.shape));
+      for (const fn of xf) s = boolOp(s, fn(b.shape), 'join');
       setBody(st, src.body, s);
     }
     return;
