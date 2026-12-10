@@ -131,11 +131,24 @@ function circleOf(e) {
 
 // cache delle info per forma (le forme non cambiano: sono immutabili per noi)
 const infoCache = new WeakMap();
+/** Oltre questo numero di facce (tipicamente un STL) il corpo si seleziona solo intero. */
+export const LIGHT_FACES = 1500;
+function faceCount(shape) {
+  const oc = R.getOC();
+  const ex = new oc.TopExp_Explorer(shape.wrapped, oc.TopAbs_ShapeEnum.TopAbs_FACE, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
+  let n = 0;
+  for (; ex.More() && n <= LIGHT_FACES; ex.Next()) n++;
+  return n;
+}
 function infoOf(shape) {
   let inf = infoCache.get(shape);
-  if (!inf) { inf = shapeInfo(shape); infoCache.set(shape, inf); }
+  if (!inf) {
+    inf = faceCount(shape) > LIGHT_FACES ? { light: true, faces: [], edges: [], faceInfo: [], edgeInfo: [] } : shapeInfo(shape);
+    infoCache.set(shape, inf);
+  }
   return inf;
 }
+const LIGHT_MSG = 'Questo corpo viene da un STL (o ha migliaia di facce): si seleziona solo intero, non le sue facce o i suoi spigoli';
 
 // ---------- risoluzione dei riferimenti geometrici ----------
 function distTo(shape, p) {
@@ -144,6 +157,7 @@ function distTo(shape, p) {
 
 function resolveFaceIdx(shape, ref) {
   const inf = infoOf(shape);
+  if (inf.light) throw new Error(LIGHT_MSG);
   let best = -1, bestS = Infinity;
   inf.faces.forEach((f, i) => {
     const fi = inf.faceInfo[i];
@@ -165,6 +179,7 @@ export function resolveFace(shape, ref) {
 
 function resolveEdgeIdx(shape, ref) {
   const inf = infoOf(shape);
+  if (inf.light) throw new Error(LIGHT_MSG);
   const near = [];
   inf.edges.forEach((e, i) => {
     const d = distTo(e, ref.p);
@@ -471,6 +486,9 @@ const FEATURES = {
       if (Math.abs(ang) > 1e-12) s = s.rotate(ang, [ctx.ev(f.cx ?? 0), ctx.ev(f.cy ?? 0), ctx.ev(f.cz ?? 0)], AXES[f.raxis || 'Z']);
       const v = [ctx.ev(f.dx ?? 0), ctx.ev(f.dy ?? 0), ctx.ev(f.dz ?? 0)];
       if (len(v) > 1e-12) s = s.translate(v);
+      // i triangoli del file STL seguono lo spostamento: niente ridisegno pesante del motore
+      const dm = displayMeshes.get(b.shape);
+      if (dm) displayMeshes.set(s, moveMesh(dm, ang, [ctx.ev(f.cx ?? 0), ctx.ev(f.cy ?? 0), ctx.ev(f.cz ?? 0)], AXES[f.raxis || 'Z'], v));
       setBody(st, id, s);
     }
   },
@@ -481,9 +499,12 @@ const FEATURES = {
       const bin = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
       const blob = new Blob([bin]);
       shape = f.format === 'step' ? await R.importSTEP(blob) : stlToSolid(bin);
+      if (f.format === 'stl') { try { stlMeshes.set(shape, stlDisplayMesh(bin, flippedStl.has(shape))); } catch { /* si disegna col motore */ } }
       ctx.importCache.set(f.id + ':' + f.hash, shape);
     }
-    addBody(st, f.id, shape.clone(), f.fname ? f.fname.replace(/\.[^.]+$/, '') : undefined);
+    const copy = shape.clone();
+    if (stlMeshes.has(shape)) displayMeshes.set(copy, stlMeshes.get(shape));
+    addBody(st, f.id, copy, f.fname ? f.fname.replace(/\.[^.]+$/, '') : undefined);
   },
 };
 
@@ -505,22 +526,75 @@ function stlToSolid(bin) {
     sew.Perform(new oc.Message_ProgressRange());
     const sewed = sew.SewedShape();
     const solids = [];
+    let anyFlip = false;
     const ex = new oc.TopExp_Explorer(sewed, oc.TopAbs_ShapeEnum.TopAbs_SHELL, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
     for (; ex.More(); ex.Next()) {
       try {
         const ms = new oc.BRepBuilderAPI_MakeSolid();
         ms.Add(oc.TopoDS.Shell(ex.Current()));
         let s = R.cast(ms.Solid());
-        if (R.measureVolume(s) < 0) s = R.cast(s.wrapped.Reversed());
+        if (R.measureVolume(s) < 0) { s = R.cast(s.wrapped.Reversed()); anyFlip = true; }
         try { s = s.simplify(); } catch { /* facce lasciate a triangoli */ }
         solids.push(s);
       } catch { /* guscio aperto: lo si salta */ }
     }
     if (!solids.length) return R.cast(sewed); // superficie aperta: si vede ma non entra nelle booleane
-    return solids.length === 1 ? solids[0] : R.makeCompound(solids);
+    const out = solids.length === 1 ? solids[0] : R.makeCompound(solids);
+    if (anyFlip) flippedStl.add(out);
+    return out;
   } finally {
     try { oc.FS.unlink(name); } catch { /* */ }
   }
+}
+
+// triangoli da disegnare per i corpi importati da STL: con decine di migliaia di facce il disegno del motore
+// esaurisce la memoria, mentre i triangoli del file sono già pronti
+const stlMeshes = new WeakMap();
+export const displayMeshes = new WeakMap();
+const flippedStl = new WeakSet();
+/** Rotazione (gradi, attorno a centro e asse) poi traslazione, applicate ai triangoli da disegnare. */
+function moveMesh(dm, angDeg, c, axis, v) {
+  const a = (angDeg * Math.PI) / 180, co = Math.cos(a), si = Math.sin(a);
+  const [ux, uy, uz] = axis;
+  // matrice di rotazione di Rodrigues
+  const M = [
+    co + ux * ux * (1 - co), ux * uy * (1 - co) - uz * si, ux * uz * (1 - co) + uy * si,
+    uy * ux * (1 - co) + uz * si, co + uy * uy * (1 - co), uy * uz * (1 - co) - ux * si,
+    uz * ux * (1 - co) - uy * si, uz * uy * (1 - co) + ux * si, co + uz * uz * (1 - co),
+  ];
+  const vertices = new Float32Array(dm.vertices.length), normals = new Float32Array(dm.normals.length);
+  for (let i = 0; i < dm.vertices.length; i += 3) {
+    const x = dm.vertices[i] - c[0], y = dm.vertices[i + 1] - c[1], z = dm.vertices[i + 2] - c[2];
+    vertices[i] = M[0] * x + M[1] * y + M[2] * z + c[0] + v[0];
+    vertices[i + 1] = M[3] * x + M[4] * y + M[5] * z + c[1] + v[1];
+    vertices[i + 2] = M[6] * x + M[7] * y + M[8] * z + c[2] + v[2];
+    const nx = dm.normals[i], ny = dm.normals[i + 1], nz = dm.normals[i + 2];
+    normals[i] = M[0] * nx + M[1] * ny + M[2] * nz;
+    normals[i + 1] = M[3] * nx + M[4] * ny + M[5] * nz;
+    normals[i + 2] = M[6] * nx + M[7] * ny + M[8] * nz;
+  }
+  return { vertices, normals, triangles: dm.triangles };
+}
+
+function stlDisplayMesh(bin, flip) {
+  const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const n = dv.getUint32(80, true);
+  if (84 + n * 50 !== bin.byteLength) throw new Error('STL non binario');
+  const vertices = new Float32Array(n * 9), normals = new Float32Array(n * 9), triangles = new Uint32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const o = 84 + i * 50 + 12;
+    const v = [];
+    for (let k = 0; k < 9; k++) v.push(dv.getFloat32(o + k * 4, true));
+    // i triangoli rovesciati (orientati verso l'interno) si girano come il solido
+    const order = flip ? [0, 2, 1] : [0, 1, 2];
+    order.forEach((src, j) => { for (let c = 0; c < 3; c++) vertices[i * 9 + j * 3 + c] = v[src * 3 + c]; });
+    const a = vertices.subarray(i * 9, i * 9 + 3), b = vertices.subarray(i * 9 + 3, i * 9 + 6), c = vertices.subarray(i * 9 + 6, i * 9 + 9);
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], wx = c[0] - a[0], wy = c[1] - a[1], wz = c[2] - a[2];
+    let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    for (let j = 0; j < 3; j++) { normals[i * 9 + j * 3] = nx / l; normals[i * 9 + j * 3 + 1] = ny / l; normals[i * 9 + j * 3 + 2] = nz / l; triangles[i * 3 + j] = i * 3 + j; }
+  }
+  return { vertices, normals, triangles };
 }
 
 function edgeMod(st, f, ctx, kind) {
@@ -652,6 +726,8 @@ export class Kernel {
         st = next;
       } catch (e) {
         error = errMessage(e, f.type);
+        // l'errore originale resta in console per la diagnosi
+        try { console.warn(`[officina] ${f.type} ${f.id}:`, e && e.message ? e.message : e, e && e.stack ? e.stack.split('\n').slice(0, 4).join(' / ') : ''); } catch { /* */ }
         errors[f.id] = error;
       }
       this.cache.set(key, { st, error });

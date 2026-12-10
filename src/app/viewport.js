@@ -600,6 +600,11 @@ export class Viewport {
       }
       if (best) return best;
     }
+    // corpo "intero" (STL): niente facce né spigoli singoli
+    if (hit && !filter.body && (filter.face || filter.edge)) {
+      const lb = this.pickBodies.get(hit.object.userData.body);
+      if (lb && lb.data && lb.data.light) return { kind: 'lightbody', body: lb.id };
+    }
     if (hit && (filter.face || filter.body)) {
       const body = hit.object.userData.body;
       if (filter.face) {

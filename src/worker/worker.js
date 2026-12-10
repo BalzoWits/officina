@@ -1,7 +1,7 @@
 // Worker CAD: OpenCascade fuori dal thread della pagina.
 import opencascade from 'replicad-opencascadejs';
 import * as R from 'replicad';
-import { Kernel, infoOf, errMessage } from './kernel.js';
+import { Kernel, infoOf, errMessage, displayMeshes } from './kernel.js';
 import { zipStore } from './zip.js';
 
 let kernel = null;
@@ -21,9 +21,14 @@ function meshBody(shape) {
   let diag = 100;
   try { const [a, b] = shape.boundingBox.bounds; diag = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]); } catch { /* */ }
   const tol = Math.min(0.2, Math.max(0.005, diag * 0.0008));
-  const m = shape.mesh({ tolerance: tol, angularTolerance: 0.25 });
-  const e = shape.meshEdges({ tolerance: tol, angularTolerance: 0.25 });
   const inf = infoOf(shape);
+  const dm = inf.light ? displayMeshes.get(shape) : null;
+  const m = dm ? { vertices: dm.vertices, normals: dm.normals, triangles: dm.triangles } : shape.mesh({ tolerance: tol, angularTolerance: 0.25 });
+  if (inf.light) {
+    // corpo "intero" (STL): solo i triangoli da disegnare, niente spigoli né facce selezionabili
+    return { light: true, vertices: new Float32Array(m.vertices), normals: new Float32Array(m.normals), triangles: new Uint32Array(m.triangles), faceGroups: [], lines: new Float32Array(0), edgeGroups: [], faceInfo: [], edgeInfo: [] };
+  }
+  const e = shape.meshEdges({ tolerance: tol, angularTolerance: 0.25 });
   // i gruppi della mesh portano l'hash della faccia/spigolo: lo riporto all'indice
   const idxOf = (list, groups, key) => {
     const byHash = new Map();
@@ -82,8 +87,9 @@ function shapesFor(ids) {
 }
 
 function fineMesh(shape) {
-  const m = shape.mesh({ tolerance: 0.01, angularTolerance: 0.1 });
-  return m;
+  const dm = displayMeshes.get(shape);
+  if (dm) return { vertices: dm.vertices, triangles: dm.triangles };
+  return shape.mesh({ tolerance: 0.01, angularTolerance: 0.1 });
 }
 
 function stlBinary(list) {

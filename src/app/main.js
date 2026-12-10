@@ -549,6 +549,7 @@ vp.onTap((x, y, ptype) => {
   if (app.mode === 'pickPlane') {
     const h = vp.pick(x, y, { plane: true, face: true }, tol);
     if (!h) return;
+    if (h.kind === 'lightbody') { toast('Su un corpo importato da STL non si può disegnare: scegli un piano o la faccia di un corpo disegnato qui', 'warn'); return; }
     if (h.kind === 'plane') startSketch({ std: h.plane });
     else if (h.kind === 'face') {
       const info = vp.pickBodies.get(h.body).data.faceInfo[h.i];
@@ -563,12 +564,23 @@ vp.onTap((x, y, ptype) => {
     const filt = { region: { region: true }, edge: { edge: true }, face: { face: true }, planarFace: { face: true }, facePoint: { face: true }, body: { body: true }, sketchLine: { sketchLine: true } }[fld.pick];
     const h = vp.pick(x, y, filt, tol);
     if (!h) return;
+    if (h.kind === 'lightbody') { toast('Questo corpo viene da un STL: si usa intero (Sposta, Combina, Serie, Specchio), non le sue facce o i suoi spigoli', 'warn'); return; }
     applyPick(fld, h);
     return;
   }
   if (app.mode === 'model') {
     const h = vp.pick(x, y, { region: true, edge: true, face: true }, tol);
     if (h && h.kind === 'region') { toggleRegionSel(h); return; }
+    if (h && h.kind === 'lightbody') {
+      // corpo da STL: si seleziona intero
+      clearModelSel();
+      app.selBody = h.body;
+      render3D();
+      renderBrowser();
+      const b = app.model.bodies.find((q) => q.id === h.body);
+      toast(`«${b ? app.doc.ui.names[b.id] || b.name : 'Corpo'}» è un corpo importato: si usa intero (Sposta, Combina, Serie, Specchio, Esporta)`);
+      return;
+    }
     app.selBody = null;
     if (!h) { clearModelSel(); return; }
     toggleModelSel(h);
